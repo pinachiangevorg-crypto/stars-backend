@@ -54,9 +54,14 @@ CREATE TABLE IF NOT EXISTS withdrawals (
     skin_name TEXT NOT NULL,
     skin_price INTEGER NOT NULL,
     pattern TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 )
 """)
+try:
+    db.execute("ALTER TABLE withdrawals ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'")
+except Exception:
+    pass
 db.commit()
 
 
@@ -71,6 +76,14 @@ def add_gold(user_id: int, amount: int) -> int:
 def get_user_donated_stars(user_id: int) -> int:
     row = db.execute("SELECT COALESCE(SUM(stars), 0) FROM payments WHERE user_id = ?", (user_id,)).fetchone()
     return row[0] if row else 0
+
+
+def format_status_ru(status: str) -> str:
+    if status == "completed":
+        return "Выкуплено"
+    if status == "rejected":
+        return "Отклонено"
+    return "На проверке • Ожидает выкупа"
 
 
 @app.post("/api/create-invoice")
@@ -127,7 +140,7 @@ async def create_withdrawal(req: Request):
         return {"ok": False, "error": "Не указан скин или цена"}
 
     cur = db.execute(
-        "INSERT INTO withdrawals (user_id, username, skin_name, skin_price, pattern) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO withdrawals (user_id, username, skin_name, skin_price, pattern, status) VALUES (?, ?, ?, ?, ?, 'pending')",
         (user_id, username, skin_name, skin_price, pattern),
     )
     db.commit()
@@ -141,8 +154,18 @@ async def create_withdrawal(req: Request):
         f"⭐ Всего задонатил: {donated_stars} Stars\n"
         f"🔫 Скин: {skin_name}\n"
         f"💰 Выставлен на рынке за: {skin_price} G\n"
-        f"🎨 Паттерн: {pattern}"
+        f"🎨 Паттерн: {pattern}\n"
+        f"📌 Статус: На проверке"
     )
+
+    reply_markup = {
+        "inline_keyboard": [
+            [
+                {"text": "✅ Выкупил", "callback_data": f"wd_done:{req_id}"},
+                {"text": "❌ Отклонить", "callback_data": f"wd_rej:{req_id}"},
+            ]
+        ]
+    }
 
     if ADMIN_CHAT_ID:
         try:
@@ -151,23 +174,140 @@ async def create_withdrawal(req: Request):
                     img_bytes = base64.b64decode(avatar_b64.split(",", 1)[1])
                     await client.post(
                         f"{API_URL}/sendPhoto",
-                        data={"chat_id": ADMIN_CHAT_ID, "caption": caption},
+                        data={
+                            "chat_id": ADMIN_CHAT_ID,
+                            "caption": caption,
+                            "reply_markup": json.dumps(reply_markup),
+                        },
                         files={"photo": ("avatar.jpg", img_bytes, "image/jpeg")},
                     )
                 else:
                     await client.post(
                         f"{API_URL}/sendMessage",
-                        json={"chat_id": ADMIN_CHAT_ID, "text": caption},
+                        json={
+                            "chat_id": ADMIN_CHAT_ID,
+                            "text": caption,
+                            "reply_markup": reply_markup,
+                        },
                     )
         except Exception:
             pass
 
-    return {"ok": True, "request_id": req_id}
+    return {"ok": True, "request_id": req_id, "status": format_status_ru("pending")}
+
+
+@app.get("/api/withdraw/status")
+async def get_withdraw_status(ids: str = ""):
+    id_list = []
+    for part in ids.split(","):
+        part = part.strip()
+        if part.isdigit():
+            id_list.append(int(part))
+
+    if not id_list:
+        return {"ok": True, "items": {}}
+
+    placeholders = ",".join("?" for _ in id_list)
+    rows = db.execute(
+        f"SELECT id, status FROM withdrawals WHERE id IN ({placeholders})",
+        id_list,
+    ).fetchall()
+
+    result = {}
+    for row_id, st in rows:
+        result[str(row_id)] = {
+            "status_code": st,
+            "status_text": format_status_ru(st),
+        }
+    return {"ok": True, "items": result}
 
 
 @app.post("/webhook/telegram")
 async def telegram_webhook(req: Request):
     update = await req.json()
+
+    if "callback_query" in update:
+        cq = update["callback_query"]
+        cq_id = cq.get("id")
+        data_str = str(cq.get("data") or "")
+        msg = cq.get("message") or {}
+        chat_id = msg.get("chat", {}).get("id")
+        message_id = msg.get("message_id")
+
+        if data_str.startswith("wd_done:") or data_str.startswith("wd_rej:"):
+            action, raw_id = data_str.split(":", 1)
+            if raw_id.isdigit():
+                req_id = int(raw_id)
+                new_status = "completed" if action == "wd_done" else "rejected"
+                row = db.execute(
+                    "SELECT user_id, skin_name, skin_price FROM withdrawals WHERE id = ?",
+                    (req_id,),
+                ).fetchone()
+
+                if row:
+                    target_user_id, skin_name, skin_price = row
+                    db.execute("UPDATE withdrawals SET status = ? WHERE id = ?", (new_status, req_id))
+                    db.commit()
+
+                    status_ru = format_status_ru(new_status)
+                    old_text = msg.get("caption") or msg.get("text") or f"Заявка #{req_id}"
+                    if "📌 Статус:" in old_text:
+                        lines = [ln for ln in old_text.splitlines() if not ln.startswith("📌 Статус:")]
+                        lines.append(f"📌 Статус: {status_ru}")
+                        updated_text = "\n".join(lines)
+                    else:
+                        updated_text = f"{old_text}\n📌 Статус: {status_ru}"
+
+                    async with httpx.AsyncClient(timeout=10) as client:
+                        if chat_id and message_id:
+                            if msg.get("caption") is not None:
+                                await client.post(
+                                    f"{API_URL}/editMessageCaption",
+                                    json={
+                                        "chat_id": chat_id,
+                                        "message_id": message_id,
+                                        "caption": updated_text,
+                                        "reply_markup": {"inline_keyboard": []},
+                                    },
+                                )
+                            else:
+                                await client.post(
+                                    f"{API_URL}/editMessageText",
+                                    json={
+                                        "chat_id": chat_id,
+                                        "message_id": message_id,
+                                        "text": updated_text,
+                                        "reply_markup": {"inline_keyboard": []},
+                                    },
+                                )
+
+                        await client.post(
+                            f"{API_URL}/answerCallbackQuery",
+                            json={
+                                "callback_query_id": cq_id,
+                                "text": f"Статус #{req_id}: {status_ru}",
+                                "show_alert": False,
+                            },
+                        )
+
+                        if target_user_id and int(target_user_id) > 0:
+                            user_msg = (
+                                f"✅ Твой скин по заявке #{req_id} ({skin_name} за {skin_price} G) выкуплен на рынке!"
+                                if new_status == "completed"
+                                else f"❌ Заявка #{req_id} ({skin_name} за {skin_price} G) отклонена."
+                            )
+                            await client.post(
+                                f"{API_URL}/sendMessage",
+                                json={"chat_id": int(target_user_id), "text": user_msg},
+                            )
+                    return {"ok": True}
+
+        async with httpx.AsyncClient(timeout=10) as client:
+            await client.post(
+                f"{API_URL}/answerCallbackQuery",
+                json={"callback_query_id": cq_id, "text": "Готово"},
+            )
+        return {"ok": True}
 
     if "pre_checkout_query" in update:
         pcq = update["pre_checkout_query"]
