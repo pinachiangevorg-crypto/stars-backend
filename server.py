@@ -1,13 +1,18 @@
 import os
+import hmac
+import time
 import json
 import base64
+import hashlib
 import sqlite3
+from urllib.parse import parse_qsl
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "").strip()
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 
 if not BOT_TOKEN:
     raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
@@ -63,6 +68,29 @@ try:
 except Exception:
     pass
 db.commit()
+
+_last_withdraw_ts = {}
+
+
+def verify_telegram_init_data(init_data: str) -> dict | None:
+    if not init_data:
+        return None
+    try:
+        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+        received_hash = pairs.pop("hash", None)
+        if not received_hash:
+            return None
+        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+        secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode("utf-8"), hashlib.sha256).digest()
+        calculated_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calculated_hash, received_hash):
+            return None
+        user_raw = pairs.get("user")
+        if user_raw:
+            return json.loads(user_raw)
+        return {}
+    except Exception:
+        return None
 
 
 def add_gold(user_id: int, amount: int) -> int:
@@ -128,16 +156,34 @@ async def get_balance(user_id: int):
 
 @app.post("/api/withdraw")
 async def create_withdrawal(req: Request):
-    data = await req.json()
-    user_id = int(data.get("user_id") or 0)
-    username = str(data.get("username") or "без ника").strip()
-    skin_name = str(data.get("skin_name") or "").strip()
-    skin_price = int(data.get("skin_price") or 0)
-    pattern = str(data.get("pattern") or "не указан").strip()
-    avatar_b64 = str(data.get("avatar_data") or "").strip()
+    init_data = req.headers.get("X-Telegram-Init-Data", "").strip()
+    tg_user = None
+    if init_data:
+        tg_user = verify_telegram_init_data(init_data)
+        if tg_user is None:
+            raise HTTPException(status_code=401, detail="Неверная подпись Telegram initData")
 
-    if not skin_name or skin_price <= 0:
-        return {"ok": False, "error": "Не указан скин или цена"}
+    data = await req.json()
+    user_id = int(tg_user.get("id") or 0) if (tg_user and tg_user.get("id")) else int(data.get("user_id") or 0)
+    tg_nick = ""
+    if tg_user:
+        tg_nick = tg_user.get("username") or tg_user.get("first_name") or ""
+    username = str(tg_nick or data.get("username") or "без ника").strip()[:64]
+    skin_name = str(data.get("skin_name") or "").strip()[:160]
+    skin_price = int(data.get("skin_price") or 0)
+    pattern = str(data.get("pattern") or "не указан").strip()[:64]
+    avatar_b64 = str(data.get("avatar_data") or "").strip()
+    if len(avatar_b64) > 350_000:
+        avatar_b64 = ""
+
+    if not skin_name or skin_price <= 0 or skin_price > 1_000_000:
+        return {"ok": False, "error": "Не указан скин или некорректная цена"}
+
+    now_ts = time.time()
+    prev_ts = _last_withdraw_ts.get(user_id, 0)
+    if user_id > 0 and (now_ts - prev_ts) < 10:
+        return {"ok": False, "error": "Слишком часто, подожди 10 секунд"}
+    _last_withdraw_ts[user_id] = now_ts
 
     cur = db.execute(
         "INSERT INTO withdrawals (user_id, username, skin_name, skin_price, pattern, status) VALUES (?, ?, ?, ?, ?, 'pending')",
@@ -224,6 +270,11 @@ async def get_withdraw_status(ids: str = ""):
 
 @app.post("/webhook/telegram")
 async def telegram_webhook(req: Request):
+    if WEBHOOK_SECRET:
+        header_secret = req.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if not hmac.compare_digest(header_secret, WEBHOOK_SECRET):
+            raise HTTPException(status_code=403, detail="Forbidden")
+
     update = await req.json()
 
     if "callback_query" in update:
@@ -361,3 +412,4 @@ async def telegram_webhook(req: Request):
             pass
 
     return {"ok": True}
+    
